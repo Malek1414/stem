@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -14,6 +15,13 @@ import iroh
 
 DEFAULT_HOME = Path.home() / ".stem" / "link"
 SCOPES = ("message", "request", "workspace")  # request = send task cards that run on this machine
+OUTBOX_MAX = 200  # waiting messages per peer
+SEEN_MAX = 2000  # message ids remembered, so a message that is sent again is stored once
+
+
+def clean_name(name: str) -> str:
+    """A name chosen by the other side: printable, one line, short."""
+    return re.sub(r"[^\w .@-]", "", str(name)).strip()[:40] or "peer"
 
 
 def _write(path: Path, obj) -> None:
@@ -68,6 +76,12 @@ class State:
         if bad:
             raise ValueError(f"unknown scopes {bad}")
         peers = self.peers()
+        # Two peers with one name would both be unreachable by name, and one could pose as the other.
+        taken = {p["name"] for i, p in peers.items() if i != endpoint_id and not p.get("revoked")}
+        base = name = clean_name(name)
+        n = 2
+        while name in taken:
+            name, n = f"{base}-{n}", n + 1
         peers[endpoint_id] = {"id": endpoint_id, "name": name, "ticket": ticket, "role": role,
                               "scopes": sorted(scopes), "revoked": False, "added": time.time()}
         self._save("peers.json", peers)
@@ -76,7 +90,7 @@ class State:
     def revoke(self, name_or_id: str) -> bool:
         peers = self.peers()
         for p in peers.values():
-            if name_or_id in (p["id"], p["name"]):
+            if name_or_id in (p["id"], p["name"]) and not p.get("revoked"):
                 p["revoked"] = True
                 self._save("peers.json", peers)
                 return True
@@ -89,6 +103,25 @@ class State:
             return False
         used.append(nonce)
         self._save("used_nonces.json", used)
+        return True
+
+    # --- outbox: messages for peers that are offline --------------------------------------------
+    def outbox(self, peer_id: str | None = None) -> list[dict]:
+        return [m for m in self._load("outbox.json", []) if peer_id in (None, m["peer"])]
+
+    def outbox_add(self, peer_id: str, params: dict) -> None:
+        if len(self.outbox(peer_id)) >= OUTBOX_MAX:
+            raise ValueError(f"{OUTBOX_MAX} messages already wait for this peer")
+        self._save("outbox.json", self.outbox() + [{"peer": peer_id, "params": params, "ts": time.time()}])
+
+    def outbox_drop(self, message_id: str) -> None:
+        self._save("outbox.json", [m for m in self.outbox() if m["params"]["message"]["messageId"] != message_id])
+
+    def first_time(self, peer_id: str, message_id: str) -> bool:
+        seen, key = self._load("seen.json", []), f"{peer_id}:{message_id}"
+        if key in seen:
+            return False
+        self._save("seen.json", (seen + [key])[-SEEN_MAX:])
         return True
 
     # --- inbox and approvals -------------------------------------------------------------------

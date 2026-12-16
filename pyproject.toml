@@ -1,6 +1,6 @@
 [project]
 name = "stem"
-version = "0.1.0"
+version = "0.2.0"
 description = "Operator + coder agents trained on your own Claude Code sessions, and a link between Claudes"
 requires-python = ">=3.12"
 dependencies = ["iroh>=1.2,<2", "a2a-sdk>=1.3,<2", "mcp>=1.10"]

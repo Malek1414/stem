@@ -11,7 +11,8 @@ description: Set up or repair the stem link daemon on this machine - make it sta
    macOS: a LaunchAgent `com.stem.link`. Linux: a systemd user unit; tell the user to run
    `sudo loginctl enable-linger $USER` so it survives logout (they must run sudo themselves).
 4. Check with `link_status()`; it should show the name and `mode: relay`.
-5. To connect, see the `link` skill (invite / join).
+5. After a plugin update, run step 3 again so the daemon runs the new version too.
+6. To connect, see the `link` skill (invite / join).
 
 Developers with a checkout can set `STEM_SRC=/path/to/stem` (with a `.venv`) before installing,
 so the daemon runs their local code instead of the GitHub version.

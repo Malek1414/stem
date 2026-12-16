@@ -6,7 +6,7 @@ Wire format: one request per QUIC bidirectional stream, JSON, then one JSON resp
   ws_append  append to a workspace this node hosts (append-only; authors recorded)
   ws_read    read a workspace this node hosts
 Every operation except join requires a known, unrevoked peer with the matching scope. Task cards from
-anyone but Malek's own nodes (role "self") wait for his approval before they count as accepted.
+anyone but the owner's own nodes (role "self") wait for the owner's approval before they count as accepted.
 Workspace entries from others are marked untrusted (memory tampering risk: arXiv 2512.15790)."""
 from __future__ import annotations
 
@@ -26,6 +26,9 @@ from .state import SCOPES, State
 
 ALPN = b"agent-forge/link/1"
 MAX_FRAME = 8 << 20
+SEND_TIMEOUT = 20  # seconds until a peer counts as offline and the message waits in the outbox
+RETRY_EVERY = 30
+OUTBOX_DAYS = 7
 MAX_BLOB = 1 << 30  # latent KV blobs, own machines only
 BLOB_MAGIC = b"AFB1"
 
@@ -54,6 +57,8 @@ class Node:
         self.ep: iroh.Endpoint | None = None
         self._conns: dict[str, iroh.Connection] = {}
         self._accept_task: asyncio.Task | None = None
+        self._retry_task: asyncio.Task | None = None
+        self._sending: dict[str, asyncio.Lock] = {}
 
     # --- lifecycle ---------------------------------------------------------------------------
     async def start(self) -> None:
@@ -71,10 +76,12 @@ class Node:
         b.bind_addr(self.bind)
         self.ep = await b.bind()
         self._accept_task = asyncio.create_task(self._accept_loop())
+        self._retry_task = asyncio.create_task(self._retry_loop())
 
     async def close(self) -> None:
-        if self._accept_task:
-            self._accept_task.cancel()
+        for task in (self._accept_task, self._retry_task):
+            if task:
+                task.cancel()
         if self.ep:
             await self.ep.close()
 
@@ -103,8 +110,19 @@ class Node:
         outer = json.loads(_unb64(invite[5:]))
         return outer["p"], _unb64(outer["s"])
 
-    async def join(self, invite: str) -> dict:
+    def cancel_invite(self, invite: str) -> dict:
+        """Make an invite issued by this node useless. Needs the code itself; works for any unused one."""
+        payload = self._check_invite(invite)
+        if not self.state.use_nonce(payload["nonce"]):
+            raise LinkError("invite was already used or cancelled; revoke the peer to cut them off")
+        return {"cancelled": True}
+
+    async def join(self, invite: str, own_machine: bool = False) -> dict:
+        """own_machine must be set for role=self invites: the inviter's cards then run here unapproved."""
         payload, _ = self.read_invite(invite)
+        if payload["role"] == "self" and not own_machine:
+            raise LinkError("this invite is for linking your own machines: whoever sent it could run tasks here "
+                            "without approval. Join it only if you made it yourself (own_machine=true)")
         res = await self._request_ticket(payload["ticket"], {
             "op": "join", "invite": invite, "name": self.state.settings["name"], "ticket": self.ticket()})
         scopes = list(SCOPES)  # what we let the inviter do here; their cards still need approval unless role self
@@ -187,8 +205,63 @@ class Node:
                  "rtt_ms": p.rtt_ms} for p in conn.paths()]
 
     async def _send_a2a(self, peer_name: str, msg: t.Message) -> dict:
+        """Deliver now, or keep the message on disk and deliver it when the peer is back, in order."""
         params = json_format.MessageToDict(t.SendMessageRequest(message=msg))
-        return await self._request(peer_name, {"op": "a2a", "method": "SendMessage", "params": params})
+        peer = self.state.peer_by_name(peer_name) or self.state.peer(peer_name)
+        if not peer:
+            raise LinkError(f"no active peer called {peer_name}")
+        if await self.flush(peer["id"]):
+            async with self._lock(peer["id"]):
+                try:
+                    return await self._deliver(peer["id"], params)
+                except LinkError:
+                    raise
+                except Exception:
+                    pass
+        self.state.outbox_add(peer["id"], params)
+        return {"status": "queued", "note": f"{peer['name']} is offline; it is delivered when they are back"}
+
+    def _lock(self, peer_id: str) -> asyncio.Lock:
+        return self._sending.setdefault(peer_id, asyncio.Lock())
+
+    async def _deliver(self, peer_id: str, params: dict) -> dict:
+        try:
+            return await asyncio.wait_for(
+                self._request(peer_id, {"op": "a2a", "method": "SendMessage", "params": params}), SEND_TIMEOUT)
+        except asyncio.TimeoutError:
+            self._conns.pop(peer_id, None)
+            raise
+
+    async def flush(self, peer_id: str) -> bool:
+        """Send what waits for a peer. False if they are still offline."""
+        async with self._lock(peer_id):
+            for m in self.state.outbox(peer_id):
+                mid, why = m["params"]["message"]["messageId"], None
+                if time.time() - m["ts"] > OUTBOX_DAYS * 86400:
+                    why = f"not reachable for {OUTBOX_DAYS} days"
+                else:
+                    try:
+                        await self._deliver(peer_id, m["params"])
+                    except LinkError as e:  # they answered and refused, or we revoked them
+                        why = str(e)
+                    except Exception:
+                        return False
+                self.state.outbox_drop(mid)
+                if why:
+                    peer = self.state.peers().get(peer_id, {})
+                    self._event({"type": "undelivered", "message_id": mid, "reason": why, "from": self.id,
+                                 "from_name": self.state.settings["name"], "to_name": peer.get("name"),
+                                 "trusted": True})
+        return True
+
+    async def _retry_loop(self) -> None:
+        while True:
+            await asyncio.sleep(RETRY_EVERY)
+            for peer_id in {m["peer"] for m in self.state.outbox()}:
+                try:
+                    await self.flush(peer_id)
+                except Exception:
+                    pass  # one broken peer must not stop the others
 
     async def send_text(self, peer: str, text: str, context_id: str = "") -> dict:
         return await self._send_a2a(peer, cards.text_message(text, context_id))
@@ -300,36 +373,50 @@ class Node:
                 raise LinkError("only SendMessage is supported over the link")
             msg = json_format.ParseDict(req["params"], t.SendMessageRequest()).message
             d = cards.decode(msg)
+            # Anything from a peer proves they are online: deliver what waits for them.
+            if self.state.outbox(peer["id"]) and not self._lock(peer["id"]).locked():
+                asyncio.create_task(self.flush(peer["id"]))
             who = {"from": peer["id"], "from_name": peer["name"], "trusted": trusted}
             if d["type"] == "card":
                 if "request" not in peer["scopes"]:
                     raise LinkError("peer lacks the request scope")
+                if not self.state.first_time(peer["id"], msg.message_id):
+                    return {"status": "duplicate", "card_id": d["card"]["id"]}
+                if not trusted and d["card"]["id"] in self.state.approvals():
+                    # Otherwise a card could be swapped between reading it and approving it.
+                    raise LinkError("a card with this id already waits for approval")
                 if trusted:
                     self._event({"type": "card", "state": "accepted", "card": d["card"], **who})
                     return {"status": "accepted", "card_id": d["card"]["id"]}
                 self.state.set_approval(d["card"]["id"], {"card": d["card"], **who, "ts": time.time()})
                 self._event({"type": "approval_needed", "card": d["card"], **who})
                 return {"status": "waiting_for_approval", "card_id": d["card"]["id"]}
-            self._event({**d, **who})
+            if self.state.first_time(peer["id"], msg.message_id):
+                self._event({**d, **who})
             return {"status": "delivered"}
         if op == "ws_append":
             return self.state.ws_append(req["ws"], peer["id"], peer["name"], trusted, str(req.get("kind", "note")),
                                         req.get("body"))
         return {"entries": self.state.ws_read(req["ws"], int(req.get("after", 0)))}
 
-    def _handle_join(self, remote: str, req: dict) -> dict:
-        payload, sig = self.read_invite(req["invite"])
+    def _check_invite(self, invite: str) -> dict:
+        payload, sig = self.read_invite(invite)
         if payload["inviter"] != self.id:
             raise LinkError("invite was not issued by this node")
         try:
             self.state.secret.public().verify(_canon(payload), iroh.Signature.from_bytes(sig))
         except Exception:
             raise LinkError("invite signature is invalid")
+        return payload
+
+    def _handle_join(self, remote: str, req: dict) -> dict:
+        payload = self._check_invite(req["invite"])
         if payload["expires"] < time.time():
             raise LinkError("invite expired")
         if not self.state.use_nonce(payload["nonce"]):
-            raise LinkError("invite already used")
-        self.state.add_peer(remote, str(req.get("name") or "peer"), str(req["ticket"]), payload["role"], payload["scopes"])
-        self._event({"type": "peer_joined", "from": remote, "from_name": req.get("name"), "role": payload["role"],
+            raise LinkError("invite already used or cancelled")
+        peer = self.state.add_peer(remote, str(req.get("name") or "peer"), str(req["ticket"]), payload["role"],
+                                   payload["scopes"])
+        self._event({"type": "peer_joined", "from": remote, "from_name": peer["name"], "role": payload["role"],
                      "trusted": payload["role"] == "self"})
         return {"name": self.state.settings["name"]}

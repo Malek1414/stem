@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # stem link CLI. Uses a local checkout when STEM_SRC points at one (with .venv), otherwise the
-# GitHub version through uvx. For `mcp`, starts a background daemon first if none is running.
-REPO="${STEM_REPO:-git+https://github.com/Malek1414/stem}"
+# tagged GitHub version that belongs to this plugin version, through uvx. For `mcp`, starts a background daemon first if none is running.
+REPO="${STEM_REPO:-git+https://github.com/Malek1414/stem@v0.2.0}"
 if [[ -n "$STEM_SRC" && -x "$STEM_SRC/.venv/bin/python" ]]; then
   export PYTHONPATH="$STEM_SRC"
   CMD=("$STEM_SRC/.venv/bin/python" -m link)

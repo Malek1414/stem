@@ -1,0 +1,11 @@
+{
+  "description": "Tell Claude when something new came in over the link",
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/notify.py\"", "timeout": 5 }] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/scripts/notify.py\"", "timeout": 5 }] }
+    ]
+  }
+}

@@ -4,7 +4,7 @@ run [--name N] [--bind ADDR] [--mode p2p|relay] [--relay-url URL]   start the da
 mcp                                                                 MCP server for Claude Code (stdio)
 status | peers | approvals | inbox [--after N]
 invite [--role peer|self] [--ttl-hours H]                           single-use invite
-join <invite> | revoke <peer> | approve <card_id> | deny <card_id> [--reason R]
+join <invite> [--own-machine] | cancel-invite <invite> | revoke <peer> | approve <card_id> | deny <card_id> [--reason R]
 send <peer> <text>                                                  free-text A2A message
 Environment: STEM_LINK_HOME (default ~/.stem/link)."""
 from __future__ import annotations
@@ -36,7 +36,10 @@ def main(argv=None) -> int:
     iv = sub.add_parser("invite")
     iv.add_argument("--role", default="peer", choices=["peer", "self"])
     iv.add_argument("--ttl-hours", type=float, default=72)
-    for c in ("join", "revoke", "approve"):
+    j = sub.add_parser("join")
+    j.add_argument("arg")
+    j.add_argument("--own-machine", action="store_true", help="the invite is from another machine of yours")
+    for c in ("cancel-invite", "revoke", "approve"):
         sub.add_parser(c).add_argument("arg")
     d = sub.add_parser("deny")
     d.add_argument("arg")
@@ -63,7 +66,8 @@ def main(argv=None) -> int:
     req = {"status": {"cmd": "status"}, "peers": {"cmd": "peers"}, "approvals": {"cmd": "approvals"},
            "inbox": {"cmd": "inbox", "after": getattr(a, "after", 0)},
            "invite": {"cmd": "invite", "role": getattr(a, "role", "peer"), "ttl_hours": getattr(a, "ttl_hours", 72)},
-           "join": {"cmd": "join", "invite": getattr(a, "arg", "")},
+           "join": {"cmd": "join", "invite": getattr(a, "arg", ""), "own_machine": getattr(a, "own_machine", False)},
+           "cancel-invite": {"cmd": "cancel_invite", "invite": getattr(a, "arg", "")},
            "revoke": {"cmd": "revoke", "peer": getattr(a, "arg", "")},
            "approve": {"cmd": "approve", "card_id": getattr(a, "arg", "")},
            "deny": {"cmd": "deny", "card_id": getattr(a, "arg", ""), "reason": getattr(a, "reason", "")},

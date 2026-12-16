@@ -48,7 +48,8 @@ class Daemon:
             s = n.state.settings
             return {"name": s["name"], "id": n.id, "mode": s["mode"], "ticket": n.ticket(),
                     "peers": len([p for p in n.state.peers().values() if not p["revoked"]]),
-                    "waiting_for_approval": len(n.state.approvals())}
+                    "waiting_for_approval": len(n.state.approvals()),
+                    "waiting_to_send": len(n.state.outbox())}
         if cmd == "ping":
             return await n.ping(req["peer"], int(req.get("n", 10)))
         if cmd == "send_kv":  # blobs go by file path, the control socket carries one JSON line
@@ -58,7 +59,9 @@ class Daemon:
         if cmd == "invite":
             return {"invite": n.make_invite(req.get("role", "peer"), req.get("scopes"), float(req.get("ttl_hours", 72)))}
         if cmd == "join":
-            return await n.join(req["invite"])
+            return await n.join(req["invite"], bool(req.get("own_machine")))
+        if cmd == "cancel_invite":
+            return n.cancel_invite(req["invite"])
         if cmd == "peers":
             return list(n.state.peers().values())
         if cmd == "revoke":

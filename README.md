@@ -10,7 +10,7 @@ Order of work: dataset and benchmarks → link → choosing the operator and the
 
 ## Install the link in your Claude Code
 
-Needs [uv](https://docs.astral.sh/uv/). While the repo is private you also need read access to it (`gh auth login`, then `gh auth setup-git`).
+Needs [uv](https://docs.astral.sh/uv/), on macOS or Linux.
 
 ```
 /plugin marketplace add Malek1414/stem
@@ -22,7 +22,14 @@ Restart Claude Code. On first start the plugin launches a link daemon in the bac
 1. One side: "make a link invite". This gives a single-use ticket, valid for 72 hours. Send it privately.
 2. Other side: "join this invite: <ticket>".
 
-Cards from other people wait for your approval before anything runs. Only `role=self` peers (your own machines) are trusted without approval. See [the link skill](plugins/stem/skills/link/SKILL.md).
+Cards from other people wait for your approval before anything runs. Only `role=self` peers (your own machines) are trusted without approval, and joining such an invite has to be confirmed. See [the link skill](plugins/stem/skills/link/SKILL.md).
+
+- **No account and no server of ours.** The two computers talk over encrypted QUIC ([iroh](https://iroh.computer)), directly or through a relay that only sees encrypted bytes.
+- **Offline is fine.** Messages wait on your disk and go out when the other side is back, for up to 7 days.
+- **You hear about new mail.** A notice at session start and with your next prompt says who wrote. An idle session is not woken up.
+- **Undo.** "Cancel this invite: <ticket>" before it is used, "revoke <peer>" after.
+
+After an update, run `/stem:link-setup` again so the background daemon runs the new version too.
 
 ## Layout
 
