@@ -81,3 +81,7 @@ uv run python -m link --help
 `link/` is the background process, the command line and the MCP server; `plugins/stem/` is the Claude Code plugin.
 Set `STEM_SRC=/path/to/checkout` to make the plugin run your copy. Up to 0.2.0 this repository also held agent
 training code; it is still in the tag `v0.2.0`.
+
+## License
+
+[MIT](LICENSE)
