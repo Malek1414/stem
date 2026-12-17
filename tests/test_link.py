@@ -15,11 +15,11 @@ async def make(tmp_path, name):
 
 @pytest.fixture
 async def trio(tmp_path):
-    me, friend, coder = [await make(tmp_path, n) for n in ("malek", "friend", "coder")]
+    me, friend, laptop = [await make(tmp_path, n) for n in ("malek", "friend", "laptop")]
     await friend.join(me.make_invite("peer"))
-    await coder.join(me.make_invite("self"), own_machine=True)
-    yield me, friend, coder
-    for n in (me, friend, coder):
+    await laptop.join(me.make_invite("self"), own_machine=True)
+    yield me, friend, laptop
+    for n in (me, friend, laptop):
         await n.close()
 
 
@@ -56,16 +56,16 @@ async def test_deny_sends_rejected(trio):
 
 
 async def test_own_machine_card_is_accepted_at_once(trio):
-    me, _, coder = trio
+    me, _, laptop = trio
     c = card()
-    assert (await coder.send_card("malek", c))["status"] == "accepted"
+    assert (await laptop.send_card("malek", c))["status"] == "accepted"
     last = me.state.inbox()[-1]
     assert last["type"] == "card" and last["trusted"] is True and last["card"]["goal"] == "set x to 2"
 
 
-async def test_progress_from_coder(trio):
-    me, _, coder = trio
-    await coder.send_progress("malek", "abc", "progress", "x" * 1000)
+async def test_progress_from_laptop(trio):
+    me, _, laptop = trio
+    await laptop.send_progress("malek", "abc", "progress", "x" * 1000)
     last = me.state.inbox()[-1]
     assert last["kind"] == "progress" and len(last["text"]) == cards.MAX_PROGRESS_TEXT
 
@@ -93,7 +93,7 @@ async def test_invite_is_single_use_and_tamper_proof(tmp_path, trio):
 
 async def test_revoked_peer_is_refused(trio):
     me, friend, _ = trio
-    assert me.state.revoke("friend")
+    assert await me.revoke("friend")
     with pytest.raises(LinkError, match="unknown or revoked"):
         await friend.send_text("malek", "still there?")
 
@@ -137,27 +137,11 @@ def test_name_persists_across_restarts(tmp_path):
 
 
 async def test_ping_and_paths(trio):
-    me, _, coder = trio
-    r = await coder.ping("malek", n=5)
+    me, _, laptop = trio
+    r = await laptop.ping("malek", n=5)
     assert r["n"] == 5 and r["median_ms"] >= 0 and r["p95_ms"] >= r["median_ms"]
-    paths = coder.paths("malek")
+    paths = laptop.paths("malek")
     assert paths and any(p["selected"] for p in paths) and paths[0]["kind"] in ("direct", "relay")
-
-
-async def test_kv_blob_from_own_machine_is_stored(trio):
-    me, _, coder = trio
-    blob = bytes(range(256)) * 40000  # ~10 MB, above the JSON frame limit
-    r = await coder.send_kv("malek", blob, {"model": "m", "seq_len": 7})
-    assert r["status"] == "stored" and r["bytes"] == len(blob)
-    last = me.state.inbox()[-1]
-    assert last["type"] == "latent_kv" and last["meta"]["seq_len"] == 7 and last["trusted"] is True
-    assert me.state.latent_blob(last["blob_id"]) == blob
-
-
-async def test_kv_blob_from_other_people_is_refused(trio):
-    _, friend, _ = trio
-    with pytest.raises(LinkError, match="own machines"):
-        await friend.send_kv("malek", b"x" * 100, {"model": "m"})
 
 
 # --- safety of invites and cards ---------------------------------------------------------------
@@ -228,9 +212,8 @@ async def test_messages_wait_for_an_offline_peer_and_arrive_once_in_order(tmp_pa
     await back.start()
     try:
         await back.send_text("malek", "I am back")  # hearing from them triggers delivery
-        p = me.state.peers()  # the ticket holds the old address; in relay mode discovery finds the new one
-        p[back.id]["ticket"] = back.ticket()
-        me.state._save("peers.json", p)
+        # the ticket holds the old address; in relay mode discovery finds the new one
+        me.state._put_peer({**me.state.peer(back.id), "ticket": back.ticket()})
         me._conns.pop(back.id, None)
         assert await me.flush(back.id)
         assert [e["text"] for e in back.state.inbox() if e["type"] == "text"] == ["one", "two"]
@@ -254,7 +237,111 @@ async def test_refused_waiting_message_is_reported(trio):
     from google.protobuf import json_format
     me, friend, _ = trio
     friend.state.outbox_add(me.id, json_format.MessageToDict(t.SendMessageRequest(message=cards.text_message("hi"))))
-    me.state.revoke("friend")
+    await me.revoke("friend")
     assert await friend.flush(me.id)
     last = friend.state.inbox()[-1]
     assert last["type"] == "undelivered" and "revoked" in last["reason"] and friend.state.outbox() == []
+
+
+# --- limits and storage --------------------------------------------------------------------------
+async def test_stranger_gets_one_small_request_and_no_more(tmp_path, trio):
+    me, _, _ = trio
+    stranger = await make(tmp_path, "stranger")
+    try:
+        conn = await stranger._connect(me.id, me.ticket())
+        with pytest.raises(LinkError, match="unknown or revoked"):
+            await stranger._roundtrip(conn, {"op": "ws_read", "ws": "hack"})
+        await asyncio.wait_for(conn.closed(), 5) if conn.close_reason() is None else None
+        stranger._conns.clear()
+        conn = await stranger._connect(me.id, me.ticket())
+        with pytest.raises(Exception):
+            await stranger._roundtrip(conn, {"op": "join", "invite": "x" * (1 << 20)})
+        assert me.state.peer(stranger.id) is None
+    finally:
+        await stranger.close()
+
+
+async def test_invite_cannot_be_redeemed_with_someone_elses_address(tmp_path, trio):
+    me, friend, _ = trio
+    other = await make(tmp_path, "other")
+    try:
+        other.ticket = friend.ticket
+        with pytest.raises(LinkError, match="address"):
+            await other.join(me.make_invite("peer"))
+        assert me.state.peer(other.id) is None
+    finally:
+        await other.close()
+
+
+async def test_too_large_is_refused_on_both_sides(trio, monkeypatch):
+    from link import node
+    me, friend, _ = trio
+    with pytest.raises(LinkError, match="too large"):
+        await friend.send_text("malek", "x" * 70_000)
+    monkeypatch.setattr(node, "_check_size", lambda *a: None)
+    size = node.MAX_REQUEST + 1
+    with pytest.raises(LinkError):
+        await friend._request("malek", {"op": "ws_append", "ws": "w", "body": "x" * size})
+    assert await me.ws_read("w") == []
+
+
+async def test_flood_is_slowed_down_and_nothing_is_lost(trio, monkeypatch):
+    from link import node
+    me, friend, _ = trio
+    monkeypatch.setattr(node, "BURST", 20)
+    monkeypatch.setattr(node, "RATE", 0.0)
+    got = [(await friend.send_text("malek", f"m{i}"))["status"] for i in range(30)]
+    assert got[:20] == ["delivered"] * 20 and set(got[20:]) == {"queued"}
+    monkeypatch.setattr(node, "BURST", 300)
+    me._buckets.clear()
+    assert await friend.flush(me.id)
+    assert [e["text"] for e in me.state.inbox() if e["type"] == "text"] == [f"m{i}" for i in range(30)]
+
+
+async def test_waiting_cards_are_bounded(trio, monkeypatch):
+    from link import node
+    me, friend, _ = trio
+    monkeypatch.setattr(node, "APPROVALS_MAX", 2)
+    for _ in range(2):
+        await friend.send_card("malek", card())
+    with pytest.raises(LinkError, match="already wait"):
+        await friend.send_card("malek", card())
+
+
+async def test_many_messages_at_once_arrive_once_each(trio):
+    me, friend, _ = trio
+    await asyncio.gather(*(friend.send_text("malek", f"m{i}") for i in range(100)))
+    got = [e["text"] for e in me.state.inbox() if e["type"] == "text"]
+    assert sorted(got) == sorted(f"m{i}" for i in range(100))
+
+
+def test_state_of_older_versions_is_taken_over(tmp_path):
+    import json
+    import iroh
+    (tmp_path / "workspaces").mkdir()
+    key = iroh.SecretKey.generate()
+    (tmp_path / "secret.key").write_bytes(key.to_bytes())
+    peer = {"id": "p1", "name": "ana", "ticket": "t", "role": "peer", "scopes": ["message"], "revoked": False, "added": 1}
+    msg = {"peer": "p1", "params": {"message": {"messageId": "m1"}}, "ts": 5.0}
+    for name, obj in (("settings.json", {"name": "old", "mode": "relay", "relay_url": None}), ("peers.json", {"p1": peer}),
+                      ("used_nonces.json", ["n1"]), ("outbox.json", [msg]), ("seen.json", ["p1:x"]), ("seq.json", 9),
+                      ("approvals.json", {"c1": {"card": {"id": "c1"}, "from": "p1"}})):
+        (tmp_path / name).write_text(json.dumps(obj))
+    (tmp_path / "inbox.jsonl").write_text('{"seq": 7, "ts": 1, "type": "text", "text": "hi"}\n{"seq": 8, "cut off')
+    (tmp_path / "workspaces" / "w.jsonl").write_text('{"ws": "w", "seq": 1, "body": "b"}\n')
+    for _ in range(2):  # imported once, also after a restart
+        st = State(tmp_path)
+        assert st.id == str(key.public()) and st.settings["name"] == "old" and st.settings["mode"] == "relay"
+        assert st.peer("p1")["name"] == "ana" and st.use_nonce("n1") is False and st.first_time("p1", "x") is False
+        assert st.outbox() == [msg] and list(st.approvals()) == ["c1"] and st.ws_read("w")[0]["body"] == "b"
+        assert st.inbox()[0]["text"] == "hi"
+        st.close()
+    assert State(tmp_path).inbox_add({"type": "text"})["seq"] == 10
+
+
+def test_inbox_pages(tmp_path):
+    st = State(tmp_path, name="me")
+    for i in range(10):
+        st.inbox_add({"type": "text", "text": str(i)})
+    assert [e["seq"] for e in st.inbox(limit=3)] == [8, 9, 10]
+    assert [e["seq"] for e in st.inbox(4, limit=3)] == [5, 6, 7]

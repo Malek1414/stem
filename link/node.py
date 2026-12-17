@@ -7,13 +7,16 @@ Wire format: one request per QUIC bidirectional stream, JSON, then one JSON resp
   ws_read    read a workspace this node hosts
 Every operation except join requires a known, unrevoked peer with the matching scope. Task cards from
 anyone but the owner's own nodes (role "self") wait for the owner's approval before they count as accepted.
-Workspace entries from others are marked untrusted (memory tampering risk: arXiv 2512.15790)."""
+Workspace entries from others are marked untrusted (memory tampering risk: arXiv 2512.15790).
+
+Limits: a stranger gets one small request (an invite) and nothing else. A peer gets bounded sizes, a bounded
+rate and a bounded number of requests at once; "busy" tells the sender to keep the message and try later."""
 from __future__ import annotations
 
 import asyncio
 import base64
 import json
-import struct
+import logging
 import time
 import uuid
 
@@ -22,15 +25,22 @@ from a2a import types as t
 from google.protobuf import json_format
 
 from . import cards
-from .state import SCOPES, State
+from .state import APPROVALS_MAX, SCOPES, State
 
 ALPN = b"agent-forge/link/1"
-MAX_FRAME = 8 << 20
+MAX_FRAME = 8 << 20  # an answer we asked for
+MAX_REQUEST = 1 << 20  # a request from a peer
+MAX_STRANGER = 16 << 10  # a request from someone we do not know: only an invite fits
+MAX_TEXT = 64 << 10  # bytes of one message, card or workspace entry
+READ_TIMEOUT = 30  # seconds for a request to arrive
+STREAMS = 16  # requests handled at once per connection
+STRANGERS = 32  # connections from unknown endpoints at once
+RATE, BURST = 5.0, 300  # requests per second and burst, per peer (own machines: ten times that)
 SEND_TIMEOUT = 20  # seconds until a peer counts as offline and the message waits in the outbox
 RETRY_EVERY = 30
 OUTBOX_DAYS = 7
-MAX_BLOB = 1 << 30  # latent KV blobs, own machines only
-BLOB_MAGIC = b"AFB1"
+
+log = logging.getLogger("stem")
 
 
 def _b64(b: bytes) -> str:
@@ -46,7 +56,17 @@ def _canon(obj) -> bytes:
 
 
 class LinkError(Exception):
-    pass
+    """The other side (or this one) refuses: trying again does not help."""
+
+
+class Busy(Exception):
+    """The other side asks to try again later."""
+
+
+def _check_size(what: str, obj) -> None:
+    n = len(obj.encode() if isinstance(obj, str) else _canon(obj))
+    if n > MAX_TEXT:
+        raise LinkError(f"{what} is too large ({n // 1024} KB, at most {MAX_TEXT // 1024} KB): send a link or a path")
 
 
 class Node:
@@ -59,31 +79,49 @@ class Node:
         self._accept_task: asyncio.Task | None = None
         self._retry_task: asyncio.Task | None = None
         self._sending: dict[str, asyncio.Lock] = {}
+        self._dialing: dict[str, asyncio.Lock] = {}
+        self._buckets: dict[str, tuple[float, float]] = {}
+        self._strangers = 0
+        self._tasks: set[asyncio.Task] = set()  # asyncio only keeps weak references
+        self.online = False
 
     # --- lifecycle ---------------------------------------------------------------------------
     async def start(self) -> None:
         b = iroh.EndpointBuilder()
         b.secret_key(self.state.secret.to_bytes())
-        mode, relay = self.state.settings.get("mode", "p2p"), self.state.settings.get("relay_url")
+        mode = self.state.settings.get("mode", "p2p")
+        relays = [u.strip() for u in (self.state.settings.get("relay_url") or "").split(",") if u.strip()]
         if mode == "relay":
             b.apply_n0()  # discovery + relays; relays only ever see end-to-end encrypted QUIC
-            if relay:
-                b.relay_mode(iroh.RelayMode.custom_from_urls([relay]))
+            if relays:
+                b.relay_mode(iroh.RelayMode.custom_from_urls(relays))
         else:
             b.apply_minimal()  # peer-to-peer only: no discovery service, no relay
             b.relay_mode(iroh.RelayMode.disabled())
         b.alpns([ALPN])
         b.bind_addr(self.bind)
         self.ep = await b.bind()
+        if mode == "relay":
+            self._spawn(self._wait_online())
         self._accept_task = asyncio.create_task(self._accept_loop())
         self._retry_task = asyncio.create_task(self._retry_loop())
 
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _wait_online(self) -> None:
+        await self.ep.online()
+        self.online = True
+
     async def close(self) -> None:
-        for task in (self._accept_task, self._retry_task):
+        for task in (self._accept_task, self._retry_task, *self._tasks):
             if task:
                 task.cancel()
         if self.ep:
             await self.ep.close()
+        self.state.close()
 
     @property
     def id(self) -> str:
@@ -117,25 +155,38 @@ class Node:
             raise LinkError("invite was already used or cancelled; revoke the peer to cut them off")
         return {"cancelled": True}
 
+    async def revoke(self, name_or_id: str) -> bool:
+        peer_id = self.state.revoke(name_or_id)
+        conn = self._conns.pop(peer_id, None) if peer_id else None
+        if conn:
+            conn.close(0, b"revoked")
+        return peer_id is not None
+
     async def join(self, invite: str, own_machine: bool = False) -> dict:
         """own_machine must be set for role=self invites: the inviter's cards then run here unapproved."""
         payload, _ = self.read_invite(invite)
         if payload["role"] == "self" and not own_machine:
             raise LinkError("this invite is for linking your own machines: whoever sent it could run tasks here "
                             "without approval. Join it only if you made it yourself (own_machine=true)")
-        res = await self._request_ticket(payload["ticket"], {
-            "op": "join", "invite": invite, "name": self.state.settings["name"], "ticket": self.ticket()})
+        if payload["inviter"] == self.id:
+            raise LinkError("this is your own invite: give it to the other side")
+        try:
+            res = await asyncio.wait_for(self._join_request(payload, {
+                "op": "join", "invite": invite, "name": self.state.settings["name"], "ticket": self.ticket()}), 45)
+        except asyncio.TimeoutError:
+            raise LinkError(f"{payload['inviter_name']} is not reachable: their computer has to be on and online "
+                            "while you join. The invite is still valid")
         scopes = list(SCOPES)  # what we let the inviter do here; their cards still need approval unless role self
         return self.state.add_peer(payload["inviter"], res["name"], payload["ticket"], payload["role"], scopes)
 
     # --- outgoing ----------------------------------------------------------------------------
     async def _connect(self, peer_id: str, ticket: str) -> iroh.Connection:
-        conn = self._conns.get(peer_id)
-        if conn is None:
-            addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
-            conn = await self.ep.connect(addr, ALPN)
-            self._conns[peer_id] = conn
-        return conn
+        async with self._dialing.setdefault(peer_id, asyncio.Lock()):
+            conn = self._conns.get(peer_id)
+            if conn is None or conn.close_reason() is not None:
+                addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
+                conn = self._conns[peer_id] = await self.ep.connect(addr, ALPN)
+            return conn
 
     async def _roundtrip(self, conn: iroh.Connection, req: dict) -> dict:
         bi = await conn.open_bi()
@@ -143,32 +194,21 @@ class Node:
         await s.write_all(json.dumps(req).encode())
         await s.finish()
         res = json.loads(await bi.recv().read_to_end(MAX_FRAME))
+        if res.get("busy"):
+            raise Busy(res.get("error", "busy"))
         if not res.get("ok"):
             raise LinkError(res.get("error", "request failed"))
         return res.get("result", {})
 
-    async def send_kv(self, peer_name: str, blob: bytes, meta: dict) -> dict:
-        """Send a latent KV blob (see latent.cache) to one of your own machines. Binary frame:
-        AFB1 + u32 header length + JSON header + raw bytes, so nothing is base64-inflated."""
-        peer = self.state.peer_by_name(peer_name) or self.state.peer(peer_name)
-        if not peer:
-            raise LinkError(f"no active peer called {peer_name}")
-        head = json.dumps({"op": "latent_kv", "meta": meta, "nbytes": len(blob)}).encode()
-        conn = await self._connect(peer["id"], peer["ticket"])
-        bi = await conn.open_bi()
-        s = bi.send()
-        await s.write_all(BLOB_MAGIC + struct.pack(">I", len(head)) + head)
-        await s.write_all(blob)
-        await s.finish()
-        res = json.loads(await bi.recv().read_to_end(MAX_FRAME))
-        if not res.get("ok"):
-            raise LinkError(res.get("error", "request failed"))
-        return res.get("result", {})
-
-    async def _request_ticket(self, ticket: str, req: dict) -> dict:
-        addr = iroh.EndpointTicket.from_string(ticket).endpoint_addr()
+    async def _join_request(self, payload: dict, req: dict) -> dict:
+        addr = iroh.EndpointTicket.from_string(payload["ticket"]).endpoint_addr()
         conn = await self.ep.connect(addr, ALPN)
-        return await self._roundtrip(conn, req)
+        try:
+            if str(conn.remote_id()) != payload["inviter"]:
+                raise LinkError("the invite leads to someone other than its author")
+            return await self._roundtrip(conn, req)
+        finally:
+            conn.close(0, b"done")
 
     async def _request(self, peer_name: str, req: dict) -> dict:
         peer = self.state.peer_by_name(peer_name) or self.state.peer(peer_name)
@@ -176,8 +216,10 @@ class Node:
             raise LinkError(f"no active peer called {peer_name}")
         for attempt in (1, 2):
             try:
-                return await self._roundtrip(await self._connect(peer["id"], peer["ticket"]), req)
-            except LinkError:
+                res = await self._roundtrip(await self._connect(peer["id"], peer["ticket"]), req)
+                self.state.touch(peer["id"])
+                return res
+            except (LinkError, Busy):
                 raise
             except Exception:
                 self._conns.pop(peer["id"], None)  # stale connection: reconnect once
@@ -216,10 +258,11 @@ class Node:
                     return await self._deliver(peer["id"], params)
                 except LinkError:
                     raise
-                except Exception:
-                    pass
+                except Exception as e:
+                    log.info("not delivered to %s yet: %r", peer["name"], e)
         self.state.outbox_add(peer["id"], params)
-        return {"status": "queued", "note": f"{peer['name']} is offline; it is delivered when they are back"}
+        return {"status": "queued", "note": f"{peer['name']} cannot take it right now (offline or busy); "
+                                            "it is delivered on its own as soon as they can"}
 
     def _lock(self, peer_id: str) -> asyncio.Lock:
         return self._sending.setdefault(peer_id, asyncio.Lock())
@@ -261,18 +304,22 @@ class Node:
                 try:
                     await self.flush(peer_id)
                 except Exception:
-                    pass  # one broken peer must not stop the others
+                    log.exception("retry failed")  # one broken peer must not stop the others
 
     async def send_text(self, peer: str, text: str, context_id: str = "") -> dict:
+        _check_size("the message", text)
         return await self._send_a2a(peer, cards.text_message(text, context_id))
 
     async def send_card(self, peer: str, card: cards.TaskCard) -> dict:
-        return await self._send_a2a(peer, cards.card_message(card))
+        msg = cards.card_message(card)
+        _check_size("the card", json_format.MessageToDict(msg))
+        return await self._send_a2a(peer, msg)
 
     async def send_progress(self, peer: str, card_id: str, kind: str, text: str = "", data: dict | None = None) -> dict:
         return await self._send_a2a(peer, cards.progress_message(card_id, kind, text, data))
 
     async def ws_append(self, ws: str, kind: str, body, host: str | None = None) -> dict:
+        _check_size("the entry", body)
         if host is None:
             return self.state.ws_append(ws, self.id, self.state.settings["name"], True, kind, body)
         return await self._request(host, {"op": "ws_append", "ws": ws, "kind": kind, "body": body})
@@ -287,9 +334,10 @@ class Node:
         a = self.state.approvals().get(card_id)
         if not a:
             raise LinkError(f"nothing waiting for approval with id {card_id}")
-        self.state.set_approval(card_id, None)
-        entry = self._event({"type": "card", "state": "accepted", "card": a["card"], "from": a["from"],
-                             "from_name": a["from_name"], "trusted": False, "approved": True})
+        with self.state.tx():
+            self.state.set_approval(card_id, None)
+            entry = self._event({"type": "card", "state": "accepted", "card": a["card"], "from": a["from"],
+                                 "from_name": a["from_name"], "trusted": False, "approved": True})
         await self.send_progress(a["from"], card_id, "accepted", "approved by the owner")
         return entry
 
@@ -311,47 +359,76 @@ class Node:
             inc = await self.ep.accept_next()
             if inc is None:
                 return
-            asyncio.create_task(self._serve(inc))
+            self._spawn(self._serve(inc))
 
     async def _serve(self, inc) -> None:
         try:
-            conn = await (await inc.accept()).connect()
-        except Exception:
+            conn = await asyncio.wait_for(self._accept(inc), READ_TIMEOUT)
+        except Exception as e:
+            log.info("connection not completed: %r", e)
             return
         remote = str(conn.remote_id())
+        if self.state.peer(remote) is None:
+            await self._serve_stranger(remote, conn)
+            return
+        slots = asyncio.Semaphore(STREAMS)
         while True:
+            await slots.acquire()
             try:
                 bi = await conn.accept_bi()
             except Exception:
                 return
-            asyncio.create_task(self._stream(remote, bi))
+            self._spawn(self._stream(remote, bi, slots))
 
-    async def _stream(self, remote: str, bi) -> None:
+    @staticmethod
+    async def _accept(inc) -> iroh.Connection:
+        return await (await inc.accept()).connect()
+
+    async def _serve_stranger(self, remote: str, conn: iroh.Connection) -> None:
+        """Someone we do not know: one request, which has to be a valid invite, then the line is closed."""
+        if self._strangers >= STRANGERS:
+            conn.close(1, b"busy")
+            return
+        self._strangers += 1
         try:
-            r = bi.recv()
-            first = await r.read_exact(8)
-            if first[:4] == BLOB_MAGIC:
-                head = json.loads(await r.read_exact(struct.unpack(">I", first[4:])[0]))
-                peer = self.state.peer(remote)  # authorise before reading a large body
-                if not peer or peer["role"] != "self" or head.get("op") != "latent_kv":
-                    raise LinkError("latent KV is only accepted from your own machines")
-                if head["nbytes"] > MAX_BLOB:
-                    raise LinkError("blob too large")
-                blob = await r.read_to_end(MAX_BLOB)
-                if len(blob) != head["nbytes"]:
-                    raise LinkError("blob truncated")
-                bid = self.state.latent_store(blob)
-                self._event({"type": "latent_kv", "blob_id": bid, "bytes": len(blob), "meta": head.get("meta", {}),
-                             "from": peer["id"], "from_name": peer["name"], "trusted": True})
-                res = {"ok": True, "result": {"status": "stored", "blob_id": bid, "bytes": len(blob)}}
-            else:
-                req = json.loads(first + await r.read_to_end(MAX_FRAME))
-                res = {"ok": True, "result": await self._handle(remote, req)}
+            bi = await asyncio.wait_for(conn.accept_bi(), READ_TIMEOUT)
+            await self._stream(remote, bi, None)
+            await asyncio.wait_for(conn.closed(), 3)  # lets the answer reach them
         except Exception as e:
+            log.info("stranger %s: %r", remote[:10], e)
+        finally:
+            self._strangers -= 1
+            conn.close(0, b"done")
+
+    def _rate_ok(self, peer: dict) -> bool:
+        k = 10 if peer["role"] == "self" else 1
+        now = time.monotonic()
+        tokens, last = self._buckets.get(peer["id"], (BURST * k, now))
+        tokens = min(BURST * k, tokens + (now - last) * RATE * k)
+        self._buckets[peer["id"]] = (max(tokens - 1, 0) if tokens >= 1 else tokens, now)
+        return tokens >= 1
+
+    async def _stream(self, remote: str, bi, slots: asyncio.Semaphore | None) -> None:
+        try:
+            limit = MAX_REQUEST if self.state.peer(remote) else MAX_STRANGER
+            req = json.loads(await asyncio.wait_for(bi.recv().read_to_end(limit), READ_TIMEOUT))
+            res = {"ok": True, "result": await self._handle(remote, req)}
+        except Busy as e:
+            res = {"ok": False, "busy": True, "error": str(e)}
+        except (LinkError, ValueError, KeyError, TypeError) as e:
             res = {"ok": False, "error": str(e) or e.__class__.__name__}
-        s = bi.send()
-        await s.write_all(json.dumps(res).encode())
-        await s.finish()
+        except Exception as e:
+            log.exception("request from %s failed", remote[:10])
+            res = {"ok": False, "error": e.__class__.__name__}
+        try:
+            s = bi.send()
+            await s.write_all(json.dumps(res).encode())
+            await s.finish()
+        except Exception as e:
+            log.info("answer to %s lost: %r", remote[:10], e)  # they send again, with the same message id
+        finally:
+            if slots:
+                slots.release()
 
     async def _handle(self, remote: str, req: dict) -> dict:
         op = req.get("op")
@@ -360,6 +437,9 @@ class Node:
         peer = self.state.peer(remote)
         if not peer:
             raise LinkError("unknown or revoked peer")
+        if not self._rate_ok(peer):
+            raise Busy("too many requests, try again later")
+        self.state.touch(peer["id"])
         if op == "ping":
             return {"pong": True}
         need = {"a2a": "message", "ws_append": "workspace", "ws_read": "workspace"}.get(op)
@@ -371,33 +451,42 @@ class Node:
         if op == "a2a":
             if req.get("method") != "SendMessage":
                 raise LinkError("only SendMessage is supported over the link")
+            _check_size("the message", req["params"])
             msg = json_format.ParseDict(req["params"], t.SendMessageRequest()).message
             d = cards.decode(msg)
             # Anything from a peer proves they are online: deliver what waits for them.
             if self.state.outbox(peer["id"]) and not self._lock(peer["id"]).locked():
-                asyncio.create_task(self.flush(peer["id"]))
-            who = {"from": peer["id"], "from_name": peer["name"], "trusted": trusted}
-            if d["type"] == "card":
-                if "request" not in peer["scopes"]:
-                    raise LinkError("peer lacks the request scope")
-                if not self.state.first_time(peer["id"], msg.message_id):
-                    return {"status": "duplicate", "card_id": d["card"]["id"]}
-                if not trusted and d["card"]["id"] in self.state.approvals():
-                    # Otherwise a card could be swapped between reading it and approving it.
-                    raise LinkError("a card with this id already waits for approval")
-                if trusted:
-                    self._event({"type": "card", "state": "accepted", "card": d["card"], **who})
-                    return {"status": "accepted", "card_id": d["card"]["id"]}
-                self.state.set_approval(d["card"]["id"], {"card": d["card"], **who, "ts": time.time()})
-                self._event({"type": "approval_needed", "card": d["card"], **who})
-                return {"status": "waiting_for_approval", "card_id": d["card"]["id"]}
-            if self.state.first_time(peer["id"], msg.message_id):
-                self._event({**d, **who})
-            return {"status": "delivered"}
+                self._spawn(self.flush(peer["id"]))
+            with self.state.tx():  # remembering the id and storing the message happen together
+                return self._receive(peer, trusted, msg.message_id, d)
         if op == "ws_append":
-            return self.state.ws_append(req["ws"], peer["id"], peer["name"], trusted, str(req.get("kind", "note")),
+            _check_size("the entry", req.get("body"))
+            return self.state.ws_append(req["ws"], peer["id"], peer["name"], trusted, str(req.get("kind", "note"))[:40],
                                         req.get("body"))
         return {"entries": self.state.ws_read(req["ws"], int(req.get("after", 0)))}
+
+    def _receive(self, peer: dict, trusted: bool, message_id: str, d: dict) -> dict:
+        who = {"from": peer["id"], "from_name": peer["name"], "trusted": trusted}
+        if d["type"] != "card":
+            if self.state.first_time(peer["id"], message_id):
+                self._event({**d, **who})
+            return {"status": "delivered"}
+        cid = d["card"]["id"]
+        if "request" not in peer["scopes"]:
+            raise LinkError("peer lacks the request scope")
+        if not self.state.first_time(peer["id"], message_id):
+            return {"status": "duplicate", "card_id": cid}
+        if trusted:
+            self._event({"type": "card", "state": "accepted", "card": d["card"], **who})
+            return {"status": "accepted", "card_id": cid}
+        if cid in self.state.approvals():
+            # Otherwise a card could be swapped between reading it and approving it.
+            raise LinkError("a card with this id already waits for approval")
+        if self.state.approvals_from(peer["id"]) >= APPROVALS_MAX:
+            raise LinkError(f"{APPROVALS_MAX} cards already wait for approval here")
+        self.state.set_approval(cid, {"card": d["card"], **who, "ts": time.time()})
+        self._event({"type": "approval_needed", "card": d["card"], **who})
+        return {"status": "waiting_for_approval", "card_id": cid}
 
     def _check_invite(self, invite: str) -> dict:
         payload, sig = self.read_invite(invite)
@@ -413,10 +502,13 @@ class Node:
         payload = self._check_invite(req["invite"])
         if payload["expires"] < time.time():
             raise LinkError("invite expired")
-        if not self.state.use_nonce(payload["nonce"]):
-            raise LinkError("invite already used or cancelled")
-        peer = self.state.add_peer(remote, str(req.get("name") or "peer"), str(req["ticket"]), payload["role"],
-                                   payload["scopes"])
-        self._event({"type": "peer_joined", "from": remote, "from_name": peer["name"], "role": payload["role"],
-                     "trusted": payload["role"] == "self"})
+        if str(iroh.EndpointTicket.from_string(str(req["ticket"])).endpoint_addr().id()) != remote:
+            raise LinkError("the address does not belong to the one joining")
+        with self.state.tx():
+            if not self.state.use_nonce(payload["nonce"]):
+                raise LinkError("invite already used or cancelled")
+            peer = self.state.add_peer(remote, str(req.get("name") or "peer"), str(req["ticket"]), payload["role"],
+                                       payload["scopes"])
+            self._event({"type": "peer_joined", "from": remote, "from_name": peer["name"], "role": payload["role"],
+                         "trusted": payload["role"] == "self"})
         return {"name": self.state.settings["name"]}

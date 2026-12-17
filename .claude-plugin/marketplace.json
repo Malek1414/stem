@@ -10,7 +10,7 @@
       "name": "stem",
       "source": "./plugins/stem",
       "description": "Connect your Claude Code to your teammates' Claudes and to your own agents: invites, task cards with approval, messages and shared workspaces over an encrypted peer-to-peer link (iroh + A2A).",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "category": "productivity"
     }
   ]

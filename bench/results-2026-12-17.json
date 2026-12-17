@@ -1,0 +1,73 @@
+{
+ "stem": {
+  "deliver": {
+   "n": 60,
+   "median_ms": 2.5,
+   "p95_ms": 4.9,
+   "missing": 0
+  },
+  "crash": {
+   "accepted": 60,
+   "refused_with_error": 0,
+   "lost": 0,
+   "twice": 0
+  },
+  "wake": {
+   "n": 10,
+   "median_ms": 3.5,
+   "p95_ms": 7.6,
+   "missing": 0
+  }
+ },
+ "reason": {
+  "deliver": {
+   "n": 60,
+   "median_ms": 1.2,
+   "p95_ms": 1.9,
+   "missing": 0
+  },
+  "crash": {
+   "accepted": 60,
+   "refused_with_error": 0,
+   "lost": 0,
+   "twice": 0
+  },
+  "wake": {
+   "n": 10,
+   "median_ms": 1.8,
+   "p95_ms": 2.0,
+   "missing": 0
+  }
+ },
+ "claude-peers": {
+  "deliver": {
+   "n": 60,
+   "median_ms": 441.8,
+   "p95_ms": 931.2,
+   "missing": 0
+  },
+  "crash": {
+   "accepted": 30,
+   "refused_with_error": 30,
+   "lost": 0,
+   "twice": 0,
+   "error": "Error sending message: Unable to connect. Is the computer able to access the url?"
+  },
+  "wake": null
+ },
+ "agmsg": {
+  "deliver": {
+   "n": 20,
+   "median_ms": 3422.9,
+   "p95_ms": 5423.8,
+   "missing": 0
+  },
+  "crash": {
+   "accepted": 60,
+   "refused_with_error": 0,
+   "lost": 0,
+   "twice": 0
+  },
+  "wake": null
+ }
+}

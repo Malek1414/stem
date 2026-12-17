@@ -1,19 +1,15 @@
 #!/usr/bin/env bash
-# stem link CLI. Uses a local checkout when STEM_SRC points at one (with .venv), otherwise the
-# tagged GitHub version that belongs to this plugin version, through uvx. For `mcp`, starts a background daemon first if none is running.
-REPO="${STEM_REPO:-git+https://github.com/Malek1414/stem@v0.2.0}"
+# stem link CLI. Runs the GitHub version that belongs to this plugin version, through uvx, or a local checkout
+# when STEM_SRC points at one (with a .venv). `mcp` starts or updates the background daemon itself.
+REPO="${STEM_REPO:-git+https://github.com/Malek1414/stem@v0.3.0}"
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export STEM_LINK_SH="$DIR/link.sh"
+[[ -f "$DIR/notify.py" ]] && export STEM_NOTIFY="$DIR/notify.py"
 if [[ -n "$STEM_SRC" && -x "$STEM_SRC/.venv/bin/python" ]]; then
   export PYTHONPATH="$STEM_SRC"
-  CMD=("$STEM_SRC/.venv/bin/python" -m link)
-else
-  command -v uvx >/dev/null || { echo "stem needs uv (https://docs.astral.sh/uv/)" >&2; exit 1; }
-  CMD=(uvx -q --from "$REPO" stem)
+  exec "$STEM_SRC/.venv/bin/python" -m link "$@"
 fi
-if [[ "$1" == mcp ]] && ! "${CMD[@]}" status >/dev/null 2>&1; then
-  H="${STEM_LINK_HOME:-$HOME/.stem/link}"
-  mkdir -p "$H"
-  # relay mode works behind NAT and VPNs; iroh upgrades to a direct path when it can
-  nohup "${CMD[@]}" run --mode relay --name "${STEM_LINK_NAME:-$(whoami)}" >> "$H/daemon.log" 2>&1 &
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; "${CMD[@]}" status >/dev/null 2>&1 && break; done
-fi
-exec "${CMD[@]}" "$@"
+# Apps started from the Dock do not have the shell's PATH.
+export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+command -v uvx >/dev/null || { echo "stem needs uv: https://docs.astral.sh/uv/" >&2; exit 1; }
+exec uvx -q --python ">=3.12" --from "$REPO" stem "$@"
