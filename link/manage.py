@@ -11,8 +11,7 @@ import time
 from pathlib import Path
 
 from . import __version__
-from .daemon import call
-from .state import DEFAULT_HOME
+from .control import DEFAULT_HOME, call
 
 NOT_RUNNING = (FileNotFoundError, ConnectionRefusedError, ConnectionResetError)
 

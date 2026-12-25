@@ -15,8 +15,7 @@ from pathlib import Path
 from mcp.server.mcpserver import MCPServer
 
 from . import __version__, manage
-from .daemon import call
-from .state import DEFAULT_HOME
+from .control import DEFAULT_HOME, call
 
 HOME = Path(os.environ.get("STEM_LINK_HOME", DEFAULT_HOME))
 

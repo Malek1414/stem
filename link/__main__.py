@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .state import DEFAULT_HOME
+from .control import DEFAULT_HOME, call
 
 
 def main(argv=None) -> int:
@@ -99,7 +99,6 @@ def main(argv=None) -> int:
         mcp_main()
         return 0
 
-    from .daemon import call
     req = {"status": {"cmd": "status"}, "peers": {"cmd": "peers"}, "approvals": {"cmd": "approvals"},
            "wake": {"cmd": "wake", "on": getattr(a, "arg", "") == "on"},
            "inbox": {"cmd": "inbox", "after": getattr(a, "after", 0)},

@@ -17,7 +17,8 @@ from pathlib import Path
 
 import iroh
 
-DEFAULT_HOME = Path.home() / ".stem" / "link"
+from .control import DEFAULT_HOME
+
 SCOPES = ("message", "request", "workspace")  # request = send task cards that run on this machine
 OUTBOX_MAX = 200  # waiting messages per peer
 SEEN_MAX = 20_000  # message ids remembered, so a message that is sent again is stored once

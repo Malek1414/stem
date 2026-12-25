@@ -14,12 +14,9 @@ import time
 from pathlib import Path
 
 from . import __version__, cards
+from .control import DEFAULT_HOME, call, control_path  # noqa: F401 - call is used from here too
 from .node import Node
-from .state import DEFAULT_HOME, State
-
-
-def control_path(home: Path = DEFAULT_HOME) -> Path:
-    return Path(home) / "control.sock"
+from .state import State
 
 
 class AlreadyRunning(RuntimeError):
@@ -155,20 +152,3 @@ class Daemon:
             sock.unlink(missing_ok=True)
             await self.node.close()
             self.lock.close()
-
-
-async def call(req: dict, home: Path = DEFAULT_HOME, timeout: float = 120):
-    """Send one control request to a running daemon."""
-    reader, writer = await asyncio.open_unix_connection(str(control_path(home)), limit=16 << 20)
-    try:
-        writer.write((json.dumps(req) + "\n").encode())
-        await writer.drain()
-        line = await asyncio.wait_for(reader.readline(), timeout)
-        if not line:
-            raise ConnectionResetError("the link daemon stopped")
-        res = json.loads(line)
-    finally:
-        writer.close()
-    if not res["ok"]:
-        raise RuntimeError(res["error"])
-    return res["result"]
